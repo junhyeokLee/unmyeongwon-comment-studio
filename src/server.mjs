@@ -5,11 +5,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { samples, summary } from './samples.mjs';
 import { chromeExecutable, demoDriver } from './chrome.mjs';
+import { youtubeBrowser } from './youtube-browser.mjs';
 import {
-  UserError, authorFor, authorizedVideos, confirmComment, listVideos, readAnalysis,
-  readVideo, settings, validDraft, validateAnchor, videoId,
+  UserError, authorFor, authorizedVideos, confirmComment, findPublishedComment, listVideos,
+  readAnalysis, readVideo, settings, validDraft, validateAnchor, videoId,
 } from './platform.mjs';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -21,6 +23,15 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535 || !Number.isInteger(
   throw new Error('PORT 또는 DAILY_LIMIT 설정을 확인하세요.');
 }
 const origin = `http://127.0.0.1:${port}`;
+const automationProfile = '유튜브1';
+const automationVideo = process.env.YOUTUBE_AUTOMATION_VIDEO_ID?.trim();
+const automationHandle = process.env.YOUTUBE_AUTOMATION_CHANNEL_HANDLE?.trim().normalize('NFC');
+const automationEnabled = Boolean(
+  process.env.YOUTUBE_AUTOMATION_AUTHORIZED === '1' &&
+  /^[\w-]{11}$/.test(automationVideo || '') &&
+  /^@[\p{L}\p{M}\p{N}_.·-]{3,30}$/u.test(automationHandle || '') &&
+  authorFor(automationProfile) && settings.youtube && settings.ai,
+);
 const db = new DatabaseSync(resolve(data, 'studio.db'));
 db.exec(`
   PRAGMA journal_mode = WAL;
@@ -28,20 +39,33 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, video TEXT NOT NULL, title TEXT NOT NULL, profile TEXT NOT NULL,
     draft TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL, day TEXT NOT NULL,
-    created TEXT NOT NULL, updated TEXT NOT NULL, detail TEXT, link TEXT
+    created TEXT NOT NULL, updated TEXT NOT NULL, detail TEXT, link TEXT,
+    delivery TEXT NOT NULL DEFAULT 'manual', attempted_at TEXT
   );
   CREATE UNIQUE INDEX IF NOT EXISTS one_active_job_per_video ON jobs (mode, video)
     WHERE state <> 'failed';
   CREATE UNIQUE INDEX IF NOT EXISTS one_manual_result_per_comment ON jobs (link)
     WHERE mode = 'manual' AND state = 'verified' AND link IS NOT NULL;
 `);
+db.exec('BEGIN IMMEDIATE');
+try {
+  const columns = new Set(db.prepare('PRAGMA table_info(jobs)').all().map(column => column.name));
+  if (!columns.has('delivery')) {
+    db.exec("ALTER TABLE jobs ADD COLUMN delivery TEXT NOT NULL DEFAULT 'manual'");
+  }
+  if (!columns.has('attempted_at')) db.exec('ALTER TABLE jobs ADD COLUMN attempted_at TEXT');
+  db.exec('COMMIT');
+} catch (error) {
+  db.exec('ROLLBACK');
+  throw error;
+}
 
 const dateFormat = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' });
 const getJob = (id) => db.prepare('SELECT * FROM jobs WHERE id = ?').get(id);
 const count = (mode, date = dateFormat.format(new Date())) =>
-  db.prepare("SELECT count(*) AS total FROM jobs WHERE mode = ? AND ((state = 'verified' AND day = ?) OR state IN ('opening', 'typing', 'manual'))").get(mode, date).total;
+  db.prepare("SELECT count(*) AS total FROM jobs WHERE mode = ? AND ((state = 'verified' AND day = ?) OR state IN ('opening', 'typing', 'posting', 'manual', 'review'))").get(mode, date).total;
 
-function reserve(video, profile, draft, mode) {
+function reserve(video, profile, draft, mode, delivery) {
   const now = new Date();
   const created = now.toISOString();
   const day = dateFormat.format(now);
@@ -52,8 +76,8 @@ function reserve(video, profile, draft, mode) {
       throw new UserError('이 영상에는 이미 완료되었거나 확인 중인 기록이 있습니다.', 409);
     }
     if (count(mode, day) >= limit) throw new UserError('오늘 작업 한도에 도달했습니다.', 409);
-    db.prepare('INSERT INTO jobs (id, video, title, profile, draft, mode, state, day, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, video.id, video.title, profile, draft, mode, 'opening', day, created, created);
+    db.prepare('INSERT INTO jobs (id, video, title, profile, draft, mode, state, day, created, updated, delivery) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, video.id, video.title, profile, draft, mode, 'opening', day, created, created, delivery);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -66,8 +90,11 @@ function update(id, from, state, detail = null, link = null) {
   const now = new Date();
   let result;
   try {
-    result = db.prepare("UPDATE jobs SET state = ?, detail = ?, link = ?, updated = ?, day = CASE WHEN ? = 'verified' THEN ? ELSE day END WHERE id = ? AND state = ?")
-      .run(state, detail, link, now.toISOString(), state, dateFormat.format(now), id, from);
+    result = db.prepare(`UPDATE jobs SET state = ?, detail = ?, link = ?, updated = ?,
+      day = CASE WHEN ? = 'verified' THEN ? ELSE day END,
+      attempted_at = CASE WHEN ? = 'posting' THEN ? ELSE attempted_at END
+      WHERE id = ? AND state = ?`)
+      .run(state, detail, link, now.toISOString(), state, dateFormat.format(now), state, now.toISOString(), id, from);
   } catch (error) {
     if (error.errcode === 2067 && error.message.includes('jobs.link')) {
       throw new UserError('이미 다른 작업에서 확인한 댓글입니다.', 409);
@@ -80,6 +107,67 @@ function update(id, from, state, detail = null, link = null) {
 
 function profileDirectory(job) {
   return resolve(data, 'chrome', job.mode, String(settings.profiles.indexOf(job.profile) + 1));
+}
+
+const approvedDirectory = resolve(data, 'chrome', 'approved', '1');
+
+function saveFailureCapture(id, screenshot) {
+  if (!Buffer.isBuffer(screenshot) || screenshot.length > 8 * 1024 * 1024) return null;
+  const directory = resolve(data, 'failures');
+  try {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    writeFileSync(resolve(directory, `${id}.png`), screenshot, { mode: 0o600 });
+    return `/captures/${id}.png`;
+  } catch (error) {
+    console.error(error.message);
+    return null;
+  }
+}
+
+function recoverInterruptedAutomaticJobs() {
+  const now = new Date().toISOString();
+  // A disconnected process must never clear a reservation after a click was possible.
+  const cutoff = new Date(Date.now() - 5 * 60_000).toISOString();
+  db.prepare(`UPDATE jobs SET state = 'review', detail = ?, updated = ?
+    WHERE delivery = 'automatic' AND state = 'posting' AND updated < ?`)
+    .run('작업이 중단됐습니다. 댓글을 다시 게시하기 전에 결과 링크를 확인하세요.', now, cutoff);
+  db.prepare(`UPDATE jobs SET state = 'failed', detail = ?, updated = ?
+    WHERE delivery = 'automatic' AND state IN ('opening', 'typing') AND updated < ?`)
+    .run('게시 버튼을 누르기 전에 작업이 중단됐습니다.', now, cutoff);
+}
+
+async function runAutomatic(job, browser, findComment) {
+  let evidence;
+  let attemptedAt;
+  try {
+    const result = await browser.run({
+      directory: approvedDirectory, videoId: job.video, draft: job.draft,
+      expectedHandle: automationHandle, expectedChannelId: authorFor(job.profile),
+      onTyping: () => update(job.id, 'opening', 'typing', '유튜브 댓글창에 한 글자씩 입력 중'),
+      onPublishAttempt: () => {
+        attemptedAt = update(job.id, 'typing', 'posting', '유튜브 게시 및 새 댓글 확인 중').attempted_at;
+      },
+      async findPublished() {
+        if (!attemptedAt) throw new Error('댓글 게시 요청 기록을 찾을 수 없습니다.');
+        for (let attempt = 0; attempt < 8; attempt++) {
+          evidence = await findComment(job.video, job.profile, job.draft, attemptedAt);
+          if (evidence) return evidence;
+          if (attempt < 7) await delay(1400);
+        }
+        throw new Error('YouTube API에서 새 댓글이 아직 확인되지 않았습니다.');
+      },
+    });
+    if (!evidence || result.link !== evidence) throw new Error('영상에 표시된 댓글과 API 확인 결과가 일치하지 않습니다.');
+    update(job.id, 'posting', 'verified', '유튜브 화면과 API에서 새 댓글 확인', evidence);
+  } catch (error) {
+    const current = getJob(job.id);
+    const reason = error?.message || '유튜브 시연이 중단됐습니다.';
+    if (current.state === 'posting') {
+      update(job.id, 'posting', 'review', `${reason} 댓글을 다시 게시하기 전에 실제 결과를 확인하세요.`, saveFailureCapture(job.id, error?.capture));
+    } else if (current.state === 'opening' || current.state === 'typing') {
+      update(job.id, current.state, 'failed', reason, saveFailureCapture(job.id, error?.capture));
+    }
+  }
 }
 
 function openChrome(job, page) {
@@ -144,13 +232,17 @@ async function body(request) {
   throw new UserError('올바르지 않은 입력입니다.');
 }
 
-async function handle(request, url, demo, openManual) {
+async function handle(request, url, operations) {
+  const { demo, openManual, automatic, findComment } = operations;
   const path = url.pathname;
   const mode = url.searchParams.get('mode') || 'demo';
-  if (request.method === 'GET' && path === '/api/settings') return { ...settings, limit };
+  if (request.method === 'GET' && path === '/api/settings') return { ...settings, limit, youtubeAutomatic: automationEnabled };
   if (request.method === 'GET' && path === '/api/videos') {
     if (!['demo', 'new', 'rising'].includes(mode)) throw new UserError('영상 목록 유형을 확인하세요.');
-    return listVideos(mode);
+    const videos = await listVideos(mode);
+    if (mode !== 'new' || !automationEnabled) return videos;
+    const testVideo = videos.find(video => video.id === automationVideo) || summary(await readVideo(automationVideo));
+    return [testVideo, ...videos.filter(video => video.id !== automationVideo)];
   }
   if (request.method === 'GET' && path === '/api/video') {
     const video = await readVideo(videoId(url.searchParams.get('input')));
@@ -158,27 +250,53 @@ async function handle(request, url, demo, openManual) {
   }
   if (request.method === 'GET' && path === '/api/activity') {
     if (!['demo', 'manual'].includes(mode)) throw new UserError('작업 유형을 확인하세요.');
+    if (mode === 'manual') recoverInterruptedAutomaticJobs();
     return { limit, count: count(mode), jobs: db.prepare('SELECT * FROM jobs WHERE mode = ? ORDER BY created DESC LIMIT 30').all(mode) };
   }
   if (request.method === 'POST' && path === '/api/analyze') {
     const input = await body(request);
     if (typeof input.id !== 'string') throw new UserError('영상을 먼저 선택하세요.');
-    return readAnalysis(input.id, input.transcript, { draftOnly: input.draftOnly === true });
+    const draftOnly = input.draftOnly === true;
+    const analysis = await readAnalysis(input.id, input.transcript, { draftOnly });
+    return { ...analysis, automaticAllowed: automationEnabled && input.id === automationVideo && !draftOnly };
+  }
+  if (request.method === 'POST' && path === '/api/profile/setup') {
+    const input = await body(request);
+    if (!automationEnabled || input.profile !== automationProfile) throw new UserError('자동 게시 승인 영상과 유튜브1 설정을 먼저 확인하세요.', 403);
+    if (operations.automaticBusy) throw new UserError('유튜브1에서 이미 작업 중입니다.', 409);
+    operations.automaticBusy = true;
+    try { await automatic.openProfile({ directory: approvedDirectory, videoId: automationVideo }); }
+    finally { operations.automaticBusy = false; }
+    return { message: '전용 크롬 창에서 유튜브1 계정으로 로그인하세요.' };
   }
   if (request.method === 'POST' && path === '/api/jobs') {
     const input = await body(request);
     if (!settings.profiles.includes(input.profile)) throw new UserError('크롬 프로필을 선택하세요.');
+    if (input.delivery !== undefined && !['manual', 'automatic'].includes(input.delivery)) throw new UserError('댓글 작성 방식을 확인하세요.');
     const draft = validDraft(input.draft);
     let video = samples.find(item => item.id === input.video);
     const jobMode = video ? 'demo' : 'manual';
+    const delivery = input.delivery === 'automatic' ? 'automatic' : video ? 'demo' : 'manual';
+    if (delivery === 'automatic' && (!automationEnabled || input.video !== automationVideo || input.profile !== automationProfile)) {
+      throw new UserError('실제 자동 게시는 승인된 테스트 영상과 유튜브1 프로필에서만 진행할 수 있습니다.', 403);
+    }
     if (!video) {
       const id = videoId(input.video);
-      if (!authorizedVideos.has(id)) throw new UserError('실제 게시는 설정에 등록한 운영자 소유 영상에서만 진행할 수 있습니다.', 403);
+      if (delivery === 'manual' && !authorizedVideos.has(id)) throw new UserError('수동 게시는 설정에 등록한 운영자 소유 영상에서만 진행할 수 있습니다.', 403);
       if (!authorFor(input.profile)) throw new UserError('게시할 프로필의 작성자 채널 ID를 설정하세요.');
       validateAnchor(id, draft, input.analysisId);
       video = await readVideo(id);
+      recoverInterruptedAutomaticJobs();
     }
-    const job = reserve(video, input.profile, draft, jobMode);
+    if (delivery === 'automatic' && operations.automaticBusy) throw new UserError('유튜브1에서 이미 작업 중입니다.', 409);
+    const job = reserve(video, input.profile, draft, jobMode, delivery);
+    if (delivery === 'automatic') {
+      operations.automaticBusy = true;
+      void runAutomatic(job, automatic, findComment)
+        .catch(error => console.error(error.message))
+        .finally(() => { operations.automaticBusy = false; });
+      return job;
+    }
     if (jobMode === 'manual') {
       try { await openManual(job, `https://www.youtube.com/watch?v=${video.id}`); }
       catch { return update(job.id, 'opening', 'failed', '크롬을 열 수 없습니다. Chrome 설치 또는 CHROME_EXECUTABLE 설정을 확인하세요.'); }
@@ -187,16 +305,7 @@ async function handle(request, url, demo, openManual) {
     function onFailure(error, screenshot) {
       const current = getJob(job.id);
       if (!['opening', 'typing'].includes(current.state)) return;
-      let link;
-      if (screenshot) {
-        const directory = resolve(data, 'failures');
-        try {
-          mkdirSync(directory, { recursive: true, mode: 0o700 });
-          writeFileSync(resolve(directory, `${job.id}.png`), screenshot, { mode: 0o600 });
-          link = `/captures/${job.id}.png`;
-        } catch (captureError) { console.error(captureError.message); }
-      }
-      update(job.id, current.state, 'failed', error.message || '크롬 자동 입력이 중단되었습니다.', link);
+      update(job.id, current.state, 'failed', error.message || '크롬 자동 입력이 중단되었습니다.', saveFailureCapture(job.id, screenshot));
     }
     void demo.run({ directory: profileDirectory(job), url: `${origin}/demo?job=${job.id}`, draft, onFailure })
       .catch(error => onFailure(error, null));
@@ -215,15 +324,16 @@ async function handle(request, url, demo, openManual) {
       if (input.draft !== job.draft) throw new UserError('입력된 댓글이 초안과 일치하지 않습니다.', 422);
       return update(id, 'typing', 'verified', '로컬 시연 댓글 확인', `/demo?job=${id}`);
     }
-    if (job.mode === 'manual' && action === 'verify' && job.state === 'manual') {
+    if (job.mode === 'manual' && action === 'verify' && ['manual', 'review'].includes(job.state)) {
       let link;
       try { link = new URL(input.link); } catch { throw new UserError('게시한 댓글의 공유 링크를 입력하세요.'); }
       if (videoId(link.href) !== job.video) throw new UserError('이 작업의 영상과 댓글 링크가 일치하지 않습니다.', 422);
-      const verified = await confirmComment(link.searchParams.get('lc') || '', job.video, job.profile, job.draft, job.created);
-      return update(id, 'manual', 'verified', '영상·작성자·댓글 내용·게시 시각 확인', verified);
+      const notBefore = job.state === 'review' ? job.attempted_at : job.created;
+      const verified = await confirmComment(link.searchParams.get('lc') || '', job.video, job.profile, job.draft, notBefore);
+      return update(id, job.state, 'verified', '영상·작성자·댓글 내용·게시 시각 확인', verified);
     }
     if (action === 'release' && input.confirm === true) {
-      if (job.mode === 'manual' && (job.state === 'manual' || job.state === 'opening')) {
+      if (job.mode === 'manual' && job.delivery === 'manual' && (job.state === 'manual' || job.state === 'opening')) {
         return update(id, job.state, 'failed', '운영자가 미게시를 확인해 작업을 종료했습니다.');
       }
       if (job.mode === 'demo' && (job.state === 'opening' || job.state === 'typing')) {
@@ -235,7 +345,8 @@ async function handle(request, url, demo, openManual) {
   throw new UserError('요청한 페이지를 찾을 수 없습니다.', 404);
 }
 
-export function createStudioServer({ demo = demoDriver(), openManual = openChrome } = {}) {
+export function createStudioServer({ demo = demoDriver(), openManual = openChrome, automatic = youtubeBrowser(), findComment = findPublishedComment } = {}) {
+  const operations = { demo, openManual, automatic, findComment, automaticBusy: false };
   const server = createServer(async (request, response) => {
     response.setHeader('x-content-type-options', 'nosniff');
     response.setHeader('referrer-policy', 'no-referrer');
@@ -258,20 +369,20 @@ export function createStudioServer({ demo = demoDriver(), openManual = openChrom
       if (capture && request.method === 'GET') {
         const job = getJob(capture[1]);
         const file = resolve(data, 'failures', `${capture[1]}.png`);
-        if (job?.mode !== 'demo' || job.state !== 'failed' || job.link !== url.pathname || !existsSync(file)) {
+        if (!job || !['failed', 'review'].includes(job.state) || job.link !== url.pathname || !existsSync(file)) {
           throw new UserError('실패 화면을 찾을 수 없습니다.', 404);
         }
         response.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
         response.end(readFileSync(file));
         return;
       }
-      send(response, 200, await handle(request, url, demo, openManual));
+      send(response, 200, await handle(request, url, operations));
     } catch (error) {
       if (!(error instanceof UserError)) console.error(error.name, error.message);
       send(response, error.status || 500, { error: error.status ? error.message : '로컬 작업 중 오류가 발생했습니다.' });
     }
   });
-  server.on('close', () => { void demo.close(); });
+  server.on('close', () => { void Promise.allSettled([demo.close(), automatic.close()]); });
   return server;
 }
 

@@ -124,6 +124,7 @@ progress::-moz-progress-bar { border-radius: 5px; background: #7e568a; }
 .timeline .done { color: var(--green); font-weight: 750; }
 .timeline .done i { background: var(--green); border-color: var(--green); }
 #publish-note { margin-top: 8px; }
+.profile-setup-panel { display: grid; gap: 5px; margin-top: 8px; }
 .message { margin-top: 8px; padding: 8px 9px; border-radius: 6px; background: #edf5ef; color: #2e6148; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .message.error { background: #faedf0; color: #883846; }
 .manual-tools { margin-top: 10px; display: grid; gap: 9px; }
@@ -147,6 +148,7 @@ td:first-child, td:nth-child(3) { white-space: nowrap; }
 .state-pill { display: inline-block; white-space: nowrap; padding: 3px 5px; border-radius: 5px; background: var(--wash); color: var(--plum); font-weight: 740; }
 .state-pill.verified { background: #edf5ef; color: var(--green); }
 .state-pill.failed { background: #faedf0; color: #883846; }
+.state-pill.review { background: #f8f0dc; color: #704e14; }
 td small { display: block; color: var(--muted); margin-top: 4px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .demo-shell { width: min(760px, calc(100% - 42px)); margin: 28px auto 50px; }

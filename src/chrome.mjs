@@ -71,13 +71,17 @@ function pageFor(client, targetId, sessionId) {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || '크롬 페이지를 읽을 수 없습니다.');
     return result.result.value;
   }
-  async function click(selector) {
+  async function click(selector, { guard } = {}) {
     const point = await evaluate(`(() => {
+      if (${guard ? `!(${guard})` : 'false'}) return null;
       const element = document.querySelector(${JSON.stringify(selector)});
       if (!element || element.disabled || !element.getClientRects().length) return null;
       element.scrollIntoView({ block: 'nearest' });
       const { x, y, width, height } = element.getBoundingClientRect();
-      return { x: x + width / 2, y: y + height / 2 };
+      const point = { x: x + width / 2, y: y + height / 2 };
+      if (!${Boolean(guard)}) return point;
+      const hit = document.elementFromPoint(point.x, point.y);
+      return element.contains(hit) ? point : null;
     })()`);
     if (!point) throw new Error(`페이지 요소를 사용할 수 없습니다 (${selector}).`);
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
@@ -102,8 +106,15 @@ function pageFor(client, targetId, sessionId) {
     navigate: (url) => send('Page.navigate', { url }),
     activate: () => client.send('Target.activateTarget', { targetId }),
     insert: (text) => send('Input.insertText', { text }),
-    async shot({ format = 'png' } = {}) {
-      const { data } = await send('Page.captureScreenshot', { format, ...(format === 'jpeg' ? { quality: 88 } : {}) });
+    async escape() {
+      for (const type of ['rawKeyDown', 'keyUp']) {
+        await send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      }
+    },
+    async shot({ format = 'png', clip } = {}) {
+      const { data } = await send('Page.captureScreenshot', {
+        format, ...(format === 'jpeg' ? { quality: 88 } : {}), ...(clip ? { clip, captureBeyondViewport: false } : {}),
+      });
       return Buffer.from(data, 'base64');
     },
   };

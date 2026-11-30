@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { samples, summary } from './samples.mjs';
 
 export const VIDEO_ID = /^[\w-]{11}$/;
+const COMMENT_ID = /^[\w.-]{8,150}$/;
 const ytKey = process.env.YOUTUBE_API_KEY?.trim();
 const aiKey = process.env.GEMINI_API_KEY?.trim();
 const playlistId = process.env.YOUTUBE_UPLOADS_PLAYLIST?.trim();
@@ -52,7 +53,7 @@ export function validDraft(value) {
   return draft;
 }
 
-async function youtube(endpoint, params) {
+async function youtubeResponse(endpoint, params) {
   if (!ytKey) throw new UserError('YouTube Data API 키를 설정한 뒤 다시 시도하세요.', 503);
   const url = new URL(`https://www.googleapis.com/youtube/v3/${endpoint}`);
   url.search = new URLSearchParams({ ...params, key: ytKey });
@@ -60,12 +61,17 @@ async function youtube(endpoint, params) {
   try { response = await fetch(url, { signal: AbortSignal.timeout(12000) }); }
   catch { throw new UserError('유튜브 연결이 지연되고 있어요. 잠시 뒤 다시 시도하세요.', 502); }
   const result = await response.json().catch(() => ({}));
-  if (response.ok) return result.items || [];
+  if (response.ok) return result;
   const reason = result.error?.errors?.[0]?.reason;
   if (reason === 'commentsDisabled') throw new UserError('이 영상은 댓글이 비활성화되어 있습니다.', 422);
   if (response.status === 404) throw new UserError('유튜브에서 해당 항목을 찾지 못했습니다.', 404);
   if (response.status === 429 || ['quotaExceeded', 'dailyLimitExceeded'].includes(reason)) throw new UserError('YouTube API 사용 한도에 도달했습니다.', 429);
   throw new UserError('YouTube API 요청이 거절됐습니다. 키와 API 활성화를 확인하세요.', 502);
+}
+
+async function youtube(endpoint, params) {
+  const response = await youtubeResponse(endpoint, params);
+  return response.items || [];
 }
 
 function liveVideo(item) {
@@ -226,22 +232,72 @@ export function validateAnchor(id, draft, analysisId) {
   if (!draft.includes(analysis.anchor)) throw new UserError('근거 구절을 초안에 유지하세요. 필요하면 초안을 다시 생성하세요.');
 }
 
-export async function confirmComment(id, video, profile, draft, notBefore) {
-  if (!/^[\w.-]{8,150}$/.test(id)) throw new UserError('유튜브 댓글 링크를 확인하세요.');
+function expectedPublication(profile, notBefore) {
   const channel = authorFor(profile);
   if (!channel) throw new UserError(`${profile}의 작성자 채널 ID를 설정하세요.`, 503);
   const reservedAt = typeof notBefore === 'string' ? Date.parse(notBefore) : NaN;
   if (!Number.isFinite(reservedAt)) throw new UserError('작업 예약 시간을 확인할 수 없습니다.', 422);
+  return { channel, reservedSecond: Math.floor(reservedAt / 1000) };
+}
+
+function normalizeComment(text) {
+  return typeof text === 'string' ? text.normalize('NFC').trim() : '';
+}
+
+function matchesComment(snippet, channel, draft) {
+  return snippet?.authorChannelId?.value === channel && normalizeComment(snippet.textOriginal || snippet.textDisplay) === draft;
+}
+
+function isRecentComment(snippet, reservedSecond) {
+  const publishedAt = typeof snippet.publishedAt === 'string' ? Date.parse(snippet.publishedAt) : NaN;
+  // YouTube can report publication time at second precision.
+  return Number.isFinite(publishedAt) && Math.floor(publishedAt / 1000) >= reservedSecond;
+}
+
+function commentLink(video, id) {
+  return `https://www.youtube.com/watch?v=${video}&lc=${encodeURIComponent(id)}`;
+}
+
+export async function confirmComment(id, video, profile, draft, notBefore) {
+  if (typeof id !== 'string' || !COMMENT_ID.test(id)) throw new UserError('유튜브 댓글 링크를 확인하세요.');
+  const { channel, reservedSecond } = expectedPublication(profile, notBefore);
   const [comment] = await youtube('comments', { part: 'snippet', id, textFormat: 'plainText' });
   const found = comment?.snippet;
-  if (!found || found.videoId !== video || found.authorChannelId?.value !== channel ||
-      (found.textOriginal || found.textDisplay || '').normalize('NFC').trim() !== draft) {
+  if (found?.videoId !== video || !matchesComment(found, channel, draft)) {
     throw new UserError('영상, 작성자 또는 댓글 내용이 기록과 일치하지 않습니다.', 422);
   }
-  const publishedAt = typeof found.publishedAt === 'string' ? Date.parse(found.publishedAt) : NaN;
-  // YouTube can report publication time at second precision.
-  if (!Number.isFinite(publishedAt) || Math.floor(publishedAt / 1000) < Math.floor(reservedAt / 1000)) {
+  if (!isRecentComment(found, reservedSecond)) {
     throw new UserError('댓글 게시 시간은 작업 예약 시간 이후여야 합니다. 예약 후 작성한 댓글의 링크를 입력하세요.', 422);
   }
-  return `https://www.youtube.com/watch?v=${video}&lc=${encodeURIComponent(id)}`;
+  return commentLink(video, id);
+}
+
+export async function findPublishedComment(video, profile, draft, notBefore) {
+  if (typeof video !== 'string' || !VIDEO_ID.test(video)) throw new UserError('영상 ID를 확인하세요.');
+  const { channel, reservedSecond } = expectedPublication(profile, notBefore);
+  const expectedText = normalizeComment(draft);
+  if (!expectedText) throw new UserError('기록된 댓글 초안을 확인하세요.', 422);
+  const params = { part: 'snippet', videoId: video, maxResults: '100', order: 'time', textFormat: 'plainText' };
+  let matchedId;
+  for (let pageNumber = 0; pageNumber < 3; pageNumber += 1) {
+    const page = await youtubeResponse('commentThreads', params);
+    if (!Array.isArray(page.items)) throw new UserError('유튜브 댓글 조회 응답을 확인할 수 없습니다.', 502);
+    for (const item of page.items) {
+      const thread = item?.snippet;
+      const comment = thread?.topLevelComment;
+      if (thread?.videoId !== video || thread.isPublic !== true ||
+          typeof comment?.id !== 'string' || !COMMENT_ID.test(comment.id)) continue;
+      const snippet = comment.snippet;
+      if (!matchesComment(snippet, channel, expectedText) || !isRecentComment(snippet, reservedSecond)) continue;
+      if (snippet.parentId || (snippet.videoId && snippet.videoId !== video)) continue;
+      if (matchedId && matchedId !== comment.id) {
+        throw new UserError('동일한 댓글이 여러 개 확인되었습니다. 실제 게시 결과를 확인해 주세요.', 409);
+      }
+      matchedId = comment.id;
+    }
+    if (!page.nextPageToken) return matchedId ? commentLink(video, matchedId) : null;
+    params.pageToken = page.nextPageToken;
+  }
+  // An incomplete scan cannot prove that a matched comment is unique.
+  throw new UserError('자동 확인 범위 안에서 게시 결과를 확정할 수 없습니다. 댓글 링크를 확인해 주세요.', 409);
 }
