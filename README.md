@@ -37,6 +37,8 @@ npm start
 | `YOUTUBE_UPLOADS_PLAYLIST` | 주최 측이나 운영자가 지정한 업로드 재생목록 조회. 비워두면 최신 연애 고민 영상 검색 |
 | `YOUTUBE_OWNED_VIDEO_IDS` | 운영자가 소유한 게시 허용 영상 ID. 쉼표로 구분 |
 | `YOUTUBE_AUTHOR_CHANNEL_1` ~ `_3` | 분리한 각 크롬 프로필에서 사용하는 유튜브 채널 ID |
+| `YOUTUBE_OAUTH_CLIENT_ID`, `YOUTUBE_OAUTH_CLIENT_SECRET` | 공식 API 게시에 사용하는 Google Desktop app OAuth 클라이언트 |
+| `YOUTUBE_API_POST_VIDEO_ID` | 공식 API 게시 대상 영상 한 개. 비어 있으면 `YOUTUBE_AUTOMATION_VIDEO_ID` 사용 |
 | `YOUTUBE_AUTOMATION_AUTHORIZED` | 승인 범위를 확인한 뒤 `1`로 활성화. 기본값 `0` |
 | `YOUTUBE_AUTOMATION_VIDEO_ID` | 승인된 단일 테스트 영상의 ID |
 | `YOUTUBE_AUTOMATION_CHANNEL_HANDLE` | `유튜브1` 전용 계정의 `@채널핸들` |
@@ -49,6 +51,15 @@ npm start
 수동 게시 모드에는 댓글이 켜진 본인 소유 공개 또는 일부 공개 영상의 ID와 작성자 채널 ID를 등록합니다. **크롬에서 댓글 달기**로 전용 프로필을 열고 해당 계정으로 로그인합니다. 유튜브에서 직접 게시하고 댓글 링크를 대시보드에 붙이면 **영상 ID, 작성자 채널 ID, 본문, 게시 시각**을 기록과 대조합니다.
 
 수동 게시의 **미게시로 작업 종료**는 실제로 게시되지 않았음을 확인한 경우에 사용합니다. 연결된 크롬에서 대시보드를 벗어나 직접 작성한 댓글은 앱의 한도에 반영되지 않습니다.
+
+### 공식 YouTube API로 테스트 영상에 게시
+
+1. YouTube Data API v3가 사용 설정된 [Google Cloud 프로젝트](https://console.cloud.google.com/auth/clients)에서 Google Auth Platform의 대상 유형을 **외부**로 정하고 **테스트 사용자**에 본인 Google 계정을 추가합니다. [Google 안내](https://developers.google.com/identity/protocols/oauth2/native-app)
+2. 클라이언트에서 **데스크톱 앱** OAuth 클라이언트를 만들고, 로컬 `.env`에 `YOUTUBE_OAUTH_CLIENT_ID`와 `YOUTUBE_OAUTH_CLIENT_SECRET`을 설정합니다. 댓글 기능이 켜진 본인 영상과 채널을 `YOUTUBE_OWNED_VIDEO_IDS`, `YOUTUBE_API_POST_VIDEO_ID`, `YOUTUBE_AUTHOR_CHANNEL_1`에 설정한 뒤 서버를 다시 시작합니다.
+3. **실제 영상 → 영상 불러오기**에서 등록 영상을 선택하고, 근거와 초안을 확인합니다. **유튜브1 → 공식 API 게시 → Google 계정 연결**에서 등록한 채널에 대한 권한에 동의합니다. 권한 동의와 설정 화면은 녹화 전에 마칩니다.
+4. 대시보드로 돌아가 작성 채널, 영상, 댓글 본문을 확인한 다음 게시 버튼을 누릅니다. 프로그램은 한 건을 등록한 뒤 공개 댓글을 다시 조회해 영상, 채널, 본문, 게시 시각을 확인합니다. **댓글 보기**에서 유튜브에 표시되는 댓글을 확인합니다.
+
+Google 권한 토큰은 실행 중 메모리에 보관합니다. 게시 응답이 불확실하면 작업 기록을 유지해 재게시를 막고 실제 댓글 링크를 확인할 수 있게 합니다. 이 방식의 시연에는 API 게시와 실제 댓글 확인이 담깁니다. 과제 원문의 크롬 댓글창 자동 타이핑은 아래 방식으로 별도 검증합니다. [댓글 등록 API](https://developers.google.com/youtube/data/reference/rest/v3/commentThreads/insert)
 
 ### 승인된 영상에서 자동 시연
 
@@ -96,7 +107,7 @@ npm run record:demo
 
 대체 시연에는 로컬과 실제 유튜브 수동 모드의 동작을 그대로 설명합니다. 실패 사유는 이력에 표시됩니다. 이미 게시했는지 확실하지 않을 때는 댓글을 먼저 확인합니다.
 
-제출 전에 영상의 장면과 설명이 실제 동작 범위를 정확히 표시하는지 확인합니다. Google Drive 또는 YouTube에 업로드한 뒤 로그아웃한 창에서 공유 링크의 재생을 확인합니다. 제작 의도는 위 내용을 바탕으로 제출 폼에 작성합니다. 공개 Git은 선택이며, 공개하는 경우 `.env`, `.runtime`, 로그인 정보와 캡처 파일을 제외합니다.
+제출 전에 영상의 장면과 설명이 실제 동작 범위를 정확히 표시하는지 확인합니다. Google Drive 또는 YouTube에 업로드한 뒤 로그아웃한 창에서 공유 링크의 재생을 확인합니다. `submission.md`의 제작 의도를 참고해 제출 폼을 작성합니다. 공개 Git은 선택이며, 공개하는 경우 `.env`, `.runtime`, 로그인 정보와 캡처 파일을 제외합니다.
 
 ## 검증
 
@@ -104,12 +115,8 @@ npm run record:demo
 npm test
 ```
 
-검증 범위는 링크·댓글 검사, 시연 상태 전이, 중복 및 일일 한도, Gemini·YouTube 모의 응답을 통한 근거와 댓글 대조입니다. 크롬 파이프와 입력·실패 캡처 경로는 모의 브라우저로 점검합니다. 실제 계정 로그인, 실서비스 API 호출, 크롬 창 실행과 녹화에는 Mac에서의 시연 확인이 필요합니다.
+검증 범위는 링크·댓글 검사, 시연 상태 전이, 중복 및 일일 한도, Gemini·YouTube 모의 응답을 통한 근거와 댓글 대조입니다. 크롬 파이프와 입력·실패 캡처 경로는 모의 브라우저로 점검합니다. 실제 계정 로그인, 실서비스 API 호출, 크롬 창 실행과 녹화에는 Mac에서의 시연 확인이 필요합니다. 제출 양식에 붙일 자기소개와 제작 의도는 `submission.md`에 포함했습니다.
 
 - [YouTube Data API](https://developers.google.com/youtube/data/reference/rest)
 - [YouTube 서비스 약관](https://www.youtube.com/t/terms)
 - [Gemini 구조화 출력](https://ai.google.dev/gemini-api/docs/structured-output)
-
-## GitHub Actions
-
-`main`에 변경이 올라가거나 워크플로를 직접 실행하면 테스트와 로컬 크롬 시연 기록을 만듭니다. 이 워크플로는 예시 데이터와 테스트 프로필을 사용합니다.

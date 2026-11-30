@@ -4,6 +4,7 @@ const ui = Object.fromEntries([
   'analysis-empty', 'transcript-box', 'transcript', 'generate', 'analysis', 'selected-channel', 'draft-origin',
   'selected-title', 'dilemma', 'evidence-source', 'evidence-time', 'evidence-quote', 'char-count', 'draft',
   'draft-note', 'analysis-status', 'profile', 'profile-setup-panel', 'profile-setup', 'quota-count', 'quota-bar', 'timeline', 'input-step', 'verify-step',
+  'delivery-picker', 'delivery', 'api-setup-panel', 'api-account', 'api-oauth-start', 'api-oauth-refresh', 'profile-label', 'profile-step',
   'publish', 'publish-note', 'publish-status', 'manual-tools', 'copy', 'verify-form', 'comment-link', 'release',
   'result-link', 'reload-history', 'history-empty', 'history-wrap', 'history',
 ].map(id => [id, $(id)]));
@@ -16,6 +17,11 @@ let analysis;
 let jobs = [];
 let busy = false;
 let setupPending = false;
+let deliveryPreference;
+let oauthAccount;
+let oauthStatusPending = false;
+let oauthStatusError = '';
+let oauthStatusRequest = 0;
 let stream = 0;
 let selection = 0;
 let activity = 0;
@@ -34,9 +40,21 @@ const activityMode = () => mode === 'demo' ? 'demo' : 'manual';
 const selectedJob = () => selected && !selected.draftOnly
   ? jobs.find(job => job.video === selected.id && job.state !== 'failed')
   : undefined;
-const canPublishAutomatically = () => mode === 'live' && selected && !selected.draftOnly &&
-  configured?.youtubeAutomatic === true && analysis?.automaticAllowed === true && Boolean(analysis.analysisId) &&
-  ui.profile.value === automaticProfile;
+const jobStatus = job => job.delivery === 'api' && job.state === 'opening' ? '채널 연결 확인 중' : statusText[job.state];
+
+function availableDeliveries() {
+  if (mode !== 'live' || !selected || selected.draftOnly || !analysis?.analysisId) return [];
+  const testProfile = ui.profile.value === automaticProfile;
+  const options = [];
+  if (testProfile && configured?.youtubeAutomatic === true && analysis.automaticAllowed === true) options.push('automatic');
+  if (testProfile && configured?.youtubeApiPosting === true && analysis.apiPostingAllowed === true) options.push('api');
+  if (analysis.manualAllowed) options.push('manual');
+  return options;
+}
+
+function selectedDelivery(options = availableDeliveries()) {
+  return options.includes(deliveryPreference) ? deliveryPreference : options[0];
+}
 
 async function api(path, data) {
   const response = await fetch(`/api/${path}`, data === undefined ? {} : {
@@ -63,6 +81,7 @@ function message(target, text, error = false) {
 function clearPanels() {
   selected = undefined;
   analysis = undefined;
+  deliveryPreference = undefined;
   ui.analysis.hidden = true;
   ui['analysis-empty'].hidden = false;
   ui['transcript-box'].hidden = true;
@@ -105,30 +124,51 @@ function renderVideos() {
 function renderWorkflow() {
   const job = selectedJob();
   const draftOnly = selected?.draftOnly === true;
-  const automatic = canPublishAutomatically();
-  const automaticWorkflow = job ? job.delivery === 'automatic' : automatic;
+  const options = availableDeliveries();
+  const delivery = selectedDelivery(options);
+  const workflow = job?.delivery ?? delivery;
+  const officialApi = delivery === 'api';
+  const apiWorkflow = workflow === 'api';
+  const automatic = delivery === 'automatic';
+  const automaticWorkflow = workflow === 'automatic';
   const review = job?.state === 'review';
-  const canPublish = mode === 'demo' || automatic || (!draftOnly && analysis?.manualAllowed && Boolean(analysis.analysisId));
+  const canPublish = mode === 'demo' || Boolean(delivery && (!officialApi || (oauthAccount && !oauthStatusPending)));
   const steps = { opening: 1, typing: 2, posting: 3, manual: 2, review: 3, verified: 4 };
   const current = job ? steps[job.state] : 0;
   [...ui.timeline.children].forEach((step, index) => {
     step.classList.toggle('active', index + 1 === current);
     step.classList.toggle('done', index + 1 < current);
   });
-  ui['input-step'].textContent = mode === 'demo' ? '댓글 입력' : automaticWorkflow ? '댓글 자동 입력' : '유튜브에서 직접 게시';
-  ui['verify-step'].textContent = mode === 'demo' ? '시연 결과 확인' : automaticWorkflow ? '게시 및 댓글 확인' : '댓글 링크 확인';
-  ui.publish.firstChild.textContent = mode === 'demo' ? '시연 시작' : draftOnly ? '초안 전용' : automatic ? '유튜브 자동 게시' : '크롬에서 댓글 달기';
+  ui['profile-label'].textContent = apiWorkflow ? '게시 프로필' : '크롬 프로필';
+  ui['profile-step'].textContent = apiWorkflow ? '채널 연결 확인' : '프로필 열기';
+  ui['input-step'].textContent = mode === 'demo' ? '댓글 입력' : apiWorkflow ? '공식 API로 게시' : automaticWorkflow ? '댓글 자동 입력' : '유튜브에서 직접 게시';
+  ui['verify-step'].textContent = mode === 'demo' ? '시연 결과 확인' : apiWorkflow || automaticWorkflow ? '게시 및 댓글 확인' : '댓글 링크 확인';
+  ui.publish.firstChild.textContent = mode === 'demo' ? '시연 시작' : draftOnly ? '초안 전용' : officialApi ? '공식 API 게시' : automatic ? '유튜브 자동 게시' : '크롬에서 댓글 달기';
   const waitingForSetup = mode === 'live' && setupPending;
   const jobActive = Boolean(job && job.state !== 'verified');
   ui.publish.disabled = !analysis || busy || waitingForSetup || jobActive || !canPublish;
+  if (officialApi && job) ui.publish.disabled = true;
   ui.profile.disabled = draftOnly || busy || waitingForSetup || jobActive;
+  ui['delivery-picker'].hidden = !options.includes('api') || options.length < 2;
+  for (const option of ui.delivery.options) {
+    option.hidden = option.disabled = !options.includes(option.value);
+  }
+  ui.delivery.value = delivery ?? '';
+  ui.delivery.disabled = busy || waitingForSetup || jobActive;
   ui['profile-setup-panel'].hidden = !automatic || Boolean(job);
   ui['profile-setup'].disabled = busy || setupPending;
+  ui['api-setup-panel'].hidden = !officialApi || Boolean(job);
+  ui['api-account'].textContent = oauthStatusPending ? '채널 연결을 확인하는 중…'
+    : oauthStatusError || (oauthAccount ? `연결된 채널 ${oauthAccount.handle}` : 'Google 계정을 연결하세요.');
+  ui['api-oauth-start'].textContent = oauthAccount ? '채널 다시 연결' : 'Google 계정 연결';
+  ui['api-oauth-refresh'].disabled = busy || oauthStatusPending;
   ui['manual-tools'].hidden = job?.state !== 'manual' && !review;
   ui.copy.hidden = review;
   ui.release.hidden = review;
-  ui['result-link'].hidden = job?.state !== 'verified';
-  if (job?.state === 'verified' && job.link) ui['result-link'].href = job.link;
+  const receipt = review && job.delivery === 'api' && job.link?.startsWith('https://www.youtube.com/watch?');
+  ui['result-link'].hidden = job?.state !== 'verified' && !receipt;
+  ui['result-link'].firstChild.textContent = receipt ? '게시 응답의 댓글 열기' : '댓글 보기';
+  if ((receipt || job?.state === 'verified') && job.link) ui['result-link'].href = job.link;
   else ui['result-link'].removeAttribute('href');
   if (mode === 'demo') {
     ui['publish-note'].textContent = '별도 크롬 프로필에서 로컬 댓글 입력과 게시를 시연합니다.';
@@ -136,12 +176,38 @@ function renderWorkflow() {
     ui['publish-note'].textContent = '급상승 후보는 댓글 초안까지만 준비할 수 있습니다.';
   } else if (review) {
     ui['publish-note'].textContent = '유튜브에서 게시 여부를 확인하고, 게시됐다면 해당 댓글의 공유 링크를 입력하세요.';
+  } else if (apiWorkflow) {
+    ui['publish-note'].textContent = '연결한 채널로 지정 테스트 영상에 댓글 한 건을 게시하고 결과를 확인합니다.';
   } else if (automaticWorkflow) {
     ui['publish-note'].textContent = '승인된 테스트 영상에서 댓글 한 건을 자동 입력하고 게시한 뒤 결과를 확인합니다.';
   } else if (canPublish) {
     ui['publish-note'].textContent = '크롬에서 직접 게시한 뒤 댓글의 공유 링크를 확인합니다.';
   } else {
     ui['publish-note'].textContent = '실제 게시는 설정에 등록한 운영자 소유 영상에서만 열립니다.';
+  }
+}
+
+async function refreshOauthStatus() {
+  if (selectedDelivery() !== 'api') return;
+  const request = ++oauthStatusRequest;
+  oauthStatusPending = true;
+  oauthStatusError = '';
+  renderWorkflow();
+  try {
+    const result = await api('youtube/oauth/status');
+    if (request !== oauthStatusRequest) return;
+    const handle = typeof result.handle === 'string' ? result.handle.trim() : '';
+    oauthAccount = result.connected === true && handle ? { handle } : undefined;
+    if (result.connected === true && !handle) oauthStatusError = '연결된 유튜브 채널을 확인할 수 없습니다.';
+  } catch (error) {
+    if (request !== oauthStatusRequest) return;
+    oauthAccount = undefined;
+    oauthStatusError = error.message || '채널 연결을 확인할 수 없습니다.';
+  } finally {
+    if (request === oauthStatusRequest) {
+      oauthStatusPending = false;
+      renderWorkflow();
+    }
   }
 }
 
@@ -215,6 +281,7 @@ async function generate() {
     ui['analysis-empty'].hidden = true;
     message(ui['analysis-status'], '');
     renderWorkflow();
+    refreshOauthStatus();
   } catch (error) {
     if (current()) message(ui['analysis-status'], error.message, true);
   } finally {
@@ -235,7 +302,7 @@ async function refreshActivity() {
   ui.history.replaceChildren(...jobs.map(job => {
     const row = node('tr');
     const status = node('td');
-    status.append(node('span', `state-pill ${job.state}`, statusText[job.state]));
+    status.append(node('span', `state-pill ${job.state}`, jobStatus(job)));
     if (job.detail) status.append(node('small', '', job.detail));
     if (['failed', 'review'].includes(job.state) && job.link?.startsWith('/captures/')) {
       const capture = node('a', 'capture-link', job.state === 'review' ? '확인 화면' : '실패 화면');
@@ -245,7 +312,7 @@ async function refreshActivity() {
       status.append(capture);
     }
     if ((job.mode === 'demo' && ['opening', 'typing'].includes(job.state)) ||
-      (job.mode === 'manual' && job.delivery !== 'automatic' && job.state === 'opening')) {
+      (job.mode === 'manual' && (!job.delivery || job.delivery === 'manual') && job.state === 'opening')) {
       const cancel = node('button', 'text-button', '시작 작업 종료');
       cancel.onclick = async () => {
         if (!window.confirm('아직 게시되지 않은 작업을 종료할까요?')) return;
@@ -262,31 +329,37 @@ async function refreshActivity() {
 
 async function publish() {
   if (!selected || ui.publish.disabled) return;
+  const delivery = selectedDelivery();
+  const draft = delivery === 'api' ? ui.draft.value.normalize('NFC').trim() : ui.draft.value;
+  if (delivery === 'api' && (!oauthAccount || !window.confirm(
+    `공식 API로 실제 댓글을 게시할까요?\n\n채널 ${oauthAccount.handle}\n영상 ${selected.title} (${selected.id})\n\n${draft}`,
+  ))) return;
   const request = ++submission;
-  const automatic = canPublishAutomatically();
   busy = true;
   const video = selected;
   const initialMode = mode;
   const current = () => request === submission && mode === initialMode && selected === video;
   renderWorkflow();
-  message(ui['publish-status'], '프로필 여는 중…');
+  message(ui['publish-status'], delivery === 'api' ? '채널과 게시 대상을 확인하는 중…' : '프로필 여는 중…');
   try {
     let job = await api('jobs', {
-      video: video.id, profile: ui.profile.value, draft: ui.draft.value,
-      ...(initialMode === 'live' && { analysisId: analysis.analysisId, delivery: automatic ? 'automatic' : 'manual' }),
+      video: video.id, profile: ui.profile.value, draft,
+      ...(initialMode === 'live' && { analysisId: analysis.analysisId, delivery }),
+      ...(delivery === 'api' && { confirmApi: true }),
     });
     while (activeStates.includes(job.state) && current()) {
       await refreshActivity();
-      if (current()) message(ui['publish-status'], statusText[job.state]);
+      if (current()) message(ui['publish-status'], jobStatus(job));
       await new Promise(resolve => setTimeout(resolve, 350));
       job = await api(`jobs/${job.id}`);
     }
     if (current()) {
       await refreshActivity();
-      if (current()) message(ui['publish-status'], job.detail || statusText[job.state], job.state === 'failed' || job.state === 'review');
+      if (current()) message(ui['publish-status'], job.detail || jobStatus(job), job.state === 'failed' || job.state === 'review');
     }
   } catch (error) {
     if (current()) message(ui['publish-status'], error.message, true);
+    if (delivery === 'api' && current()) refreshOauthStatus();
   } finally {
     if (request === submission) busy = false;
     renderWorkflow();
@@ -327,9 +400,30 @@ ui.load.onclick = loadVideos;
 ui.generate.onclick = generate;
 ui.draft.oninput = updateLength;
 ui.publish.onclick = publish;
-ui.profile.onchange = renderWorkflow;
+ui.profile.onchange = () => {
+  renderWorkflow();
+  refreshOauthStatus();
+};
+ui.delivery.onchange = () => {
+  deliveryPreference = ui.delivery.value;
+  renderWorkflow();
+  refreshOauthStatus();
+};
+ui['api-oauth-start'].onclick = event => {
+  if (selectedDelivery() !== 'api' || busy || selectedJob()) {
+    event.preventDefault();
+    return;
+  }
+  ++oauthStatusRequest;
+  oauthAccount = undefined;
+  oauthStatusPending = false;
+  oauthStatusError = '';
+  renderWorkflow();
+};
+ui['api-oauth-refresh'].onclick = refreshOauthStatus;
+window.addEventListener('focus', refreshOauthStatus);
 ui['profile-setup'].onclick = async () => {
-  if (!canPublishAutomatically() || busy || setupPending || selectedJob()) return;
+  if (selectedDelivery() !== 'automatic' || busy || setupPending || selectedJob()) return;
   const video = selected;
   setupPending = true;
   renderWorkflow();
@@ -403,5 +497,6 @@ api('settings').then(result => {
   configured = result;
   ui.connection.textContent = result.youtube && result.ai ? 'API 연결 설정됨' : '로컬 실행';
   renderWorkflow();
+  refreshOauthStatus();
 }).catch(() => { ui.connection.textContent = '연결 확인 필요'; });
 refreshActivity().catch(() => {});

@@ -9,8 +9,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { samples, summary } from './samples.mjs';
 import { chromeExecutable, demoDriver } from './chrome.mjs';
 import { youtubeBrowser } from './youtube-browser.mjs';
+import { createYouTubeOAuth } from './youtube-oauth.mjs';
 import {
-  UserError, authorFor, authorizedVideos, confirmComment, findPublishedComment, listVideos,
+  UserError, VIDEO_ID, authorFor, authorizedVideos, confirmComment, findPublishedComment, listVideos,
   readAnalysis, readVideo, settings, validDraft, validateAnchor, videoId,
 } from './platform.mjs';
 
@@ -25,6 +26,7 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535 || !Number.isInteger(
 const origin = `http://127.0.0.1:${port}`;
 const automationProfile = '유튜브1';
 const automationVideo = process.env.YOUTUBE_AUTOMATION_VIDEO_ID?.trim();
+const apiVideo = process.env.YOUTUBE_API_POST_VIDEO_ID?.trim() || automationVideo;
 const automationHandle = process.env.YOUTUBE_AUTOMATION_CHANNEL_HANDLE?.trim().normalize('NFC');
 const automationEnabled = Boolean(
   process.env.YOUTUBE_AUTOMATION_AUTHORIZED === '1' &&
@@ -124,16 +126,16 @@ function saveFailureCapture(id, screenshot) {
   }
 }
 
-function recoverInterruptedAutomaticJobs() {
+function recoverInterruptedPostingJobs() {
   const now = new Date().toISOString();
   // A disconnected process must never clear a reservation after a click was possible.
   const cutoff = new Date(Date.now() - 5 * 60_000).toISOString();
   db.prepare(`UPDATE jobs SET state = 'review', detail = ?, updated = ?
-    WHERE delivery = 'automatic' AND state = 'posting' AND updated < ?`)
+    WHERE delivery IN ('automatic', 'api') AND state = 'posting' AND updated < ?`)
     .run('작업이 중단됐습니다. 댓글을 다시 게시하기 전에 결과 링크를 확인하세요.', now, cutoff);
   db.prepare(`UPDATE jobs SET state = 'failed', detail = ?, updated = ?
-    WHERE delivery = 'automatic' AND state IN ('opening', 'typing') AND updated < ?`)
-    .run('게시 버튼을 누르기 전에 작업이 중단됐습니다.', now, cutoff);
+    WHERE delivery IN ('automatic', 'api') AND state IN ('opening', 'typing') AND updated < ?`)
+    .run('게시 요청 전에 작업이 중단됐습니다.', now, cutoff);
 }
 
 async function runAutomatic(job, browser, findComment) {
@@ -166,6 +168,41 @@ async function runAutomatic(job, browser, findComment) {
       update(job.id, 'posting', 'review', `${reason} 댓글을 다시 게시하기 전에 실제 결과를 확인하세요.`, saveFailureCapture(job.id, error?.capture));
     } else if (current.state === 'opening' || current.state === 'typing') {
       update(job.id, current.state, 'failed', reason, saveFailureCapture(job.id, error?.capture));
+    }
+  }
+}
+
+async function runApiPosting(job, oauth, verifyComment) {
+  let receipt;
+  let attemptedAt;
+  try {
+    receipt = await oauth.publish({
+      videoId: job.video, draft: job.draft,
+      onPublishAttempt() {
+        attemptedAt = update(job.id, 'opening', 'posting', 'YouTube 공식 API로 댓글 게시 요청 중').attempted_at;
+      },
+    });
+    if (!attemptedAt) throw new Error('게시 시각을 확인할 수 없습니다.');
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        const link = await verifyComment(receipt.id, job.video, job.profile, job.draft, attemptedAt);
+        if (link !== receipt.link) throw new Error('게시 응답의 댓글 링크가 확인 결과와 일치하지 않습니다.');
+        update(job.id, 'posting', 'verified', 'YouTube 공식 API에서 실제 댓글 확인', link);
+        return;
+      } catch (error) {
+        // A newly posted comment can take a moment to appear in public reads.
+        if (attempt === 5 || ![404, 422].includes(error.status)) throw error;
+        await delay(1000);
+      }
+    }
+  } catch (error) {
+    const current = getJob(job.id);
+    const reason = error?.message || 'YouTube 공식 API 요청을 완료하지 못했습니다.';
+    if (current.state === 'opening' || (current.state === 'posting' && error.postRejected === true)) {
+      update(job.id, current.state, 'failed', reason);
+    } else if (current.state === 'posting') {
+      // Preserve the reservation when a request may already have created a comment.
+      update(job.id, 'posting', 'review', `${reason} 실제 결과를 확인해 주세요.`, receipt?.link ?? error?.receipt?.link);
     }
   }
 }
@@ -233,16 +270,22 @@ async function body(request) {
 }
 
 async function handle(request, url, operations) {
-  const { demo, openManual, automatic, findComment } = operations;
+  const { demo, openManual, automatic, findComment, youtubeOAuth, apiPostingEnabled, verifyApiComment } = operations;
   const path = url.pathname;
   const mode = url.searchParams.get('mode') || 'demo';
-  if (request.method === 'GET' && path === '/api/settings') return { ...settings, limit, youtubeAutomatic: automationEnabled };
+  if (request.method === 'GET' && path === '/api/settings') {
+    return { ...settings, limit, youtubeAutomatic: automationEnabled, youtubeApiPosting: apiPostingEnabled };
+  }
+  if (request.method === 'GET' && path === '/api/youtube/oauth/status') {
+    return apiPostingEnabled ? youtubeOAuth.status() : { connected: false };
+  }
   if (request.method === 'GET' && path === '/api/videos') {
     if (!['demo', 'new', 'rising'].includes(mode)) throw new UserError('영상 목록 유형을 확인하세요.');
     const videos = await listVideos(mode);
-    if (mode !== 'new' || !automationEnabled) return videos;
-    const testVideo = videos.find(video => video.id === automationVideo) || summary(await readVideo(automationVideo));
-    return [testVideo, ...videos.filter(video => video.id !== automationVideo)];
+    const preferredVideo = automationEnabled ? automationVideo : apiPostingEnabled ? apiVideo : null;
+    if (mode !== 'new' || !preferredVideo) return videos;
+    const testVideo = videos.find(video => video.id === preferredVideo) || summary(await readVideo(preferredVideo));
+    return [testVideo, ...videos.filter(video => video.id !== preferredVideo)];
   }
   if (request.method === 'GET' && path === '/api/video') {
     const video = await readVideo(videoId(url.searchParams.get('input')));
@@ -250,7 +293,7 @@ async function handle(request, url, operations) {
   }
   if (request.method === 'GET' && path === '/api/activity') {
     if (!['demo', 'manual'].includes(mode)) throw new UserError('작업 유형을 확인하세요.');
-    if (mode === 'manual') recoverInterruptedAutomaticJobs();
+    if (mode === 'manual') recoverInterruptedPostingJobs();
     return { limit, count: count(mode), jobs: db.prepare('SELECT * FROM jobs WHERE mode = ? ORDER BY created DESC LIMIT 30').all(mode) };
   }
   if (request.method === 'POST' && path === '/api/analyze') {
@@ -258,7 +301,11 @@ async function handle(request, url, operations) {
     if (typeof input.id !== 'string') throw new UserError('영상을 먼저 선택하세요.');
     const draftOnly = input.draftOnly === true;
     const analysis = await readAnalysis(input.id, input.transcript, { draftOnly });
-    return { ...analysis, automaticAllowed: automationEnabled && input.id === automationVideo && !draftOnly };
+    return {
+      ...analysis,
+      automaticAllowed: automationEnabled && input.id === automationVideo && !draftOnly,
+      apiPostingAllowed: apiPostingEnabled && input.id === apiVideo && !draftOnly,
+    };
   }
   if (request.method === 'POST' && path === '/api/profile/setup') {
     const input = await body(request);
@@ -272,13 +319,20 @@ async function handle(request, url, operations) {
   if (request.method === 'POST' && path === '/api/jobs') {
     const input = await body(request);
     if (!settings.profiles.includes(input.profile)) throw new UserError('크롬 프로필을 선택하세요.');
-    if (input.delivery !== undefined && !['manual', 'automatic'].includes(input.delivery)) throw new UserError('댓글 작성 방식을 확인하세요.');
+    if (input.delivery !== undefined && !['manual', 'automatic', 'api'].includes(input.delivery)) throw new UserError('댓글 작성 방식을 확인하세요.');
     const draft = validDraft(input.draft);
     let video = samples.find(item => item.id === input.video);
     const jobMode = video ? 'demo' : 'manual';
-    const delivery = input.delivery === 'automatic' ? 'automatic' : video ? 'demo' : 'manual';
+    const delivery = ['automatic', 'api'].includes(input.delivery) ? input.delivery : video ? 'demo' : 'manual';
     if (delivery === 'automatic' && (!automationEnabled || input.video !== automationVideo || input.profile !== automationProfile)) {
       throw new UserError('실제 자동 게시는 승인된 테스트 영상과 유튜브1 프로필에서만 진행할 수 있습니다.', 403);
+    }
+    if (delivery === 'api') {
+      if (!apiPostingEnabled || input.video !== apiVideo || input.profile !== automationProfile || video) {
+        throw new UserError('공식 API 게시는 설정된 본인 소유 테스트 영상과 유튜브1에서만 가능합니다.', 403);
+      }
+      if (input.confirmApi !== true) throw new UserError('게시할 채널, 영상, 댓글을 확인하세요.', 400);
+      if (!youtubeOAuth.status().connected) throw new UserError('공식 API 게시 전에 유튜브1 계정을 연결하세요.', 403);
     }
     if (!video) {
       const id = videoId(input.video);
@@ -286,7 +340,10 @@ async function handle(request, url, operations) {
       if (!authorFor(input.profile)) throw new UserError('게시할 프로필의 작성자 채널 ID를 설정하세요.');
       validateAnchor(id, draft, input.analysisId);
       video = await readVideo(id);
-      recoverInterruptedAutomaticJobs();
+      if (delivery === 'api' && video.channelId !== authorFor(input.profile)) {
+        throw new UserError('테스트 영상의 소유 채널이 유튜브1과 일치하지 않습니다.', 403);
+      }
+      recoverInterruptedPostingJobs();
     }
     if (delivery === 'automatic' && operations.automaticBusy) throw new UserError('유튜브1에서 이미 작업 중입니다.', 409);
     const job = reserve(video, input.profile, draft, jobMode, delivery);
@@ -295,6 +352,10 @@ async function handle(request, url, operations) {
       void runAutomatic(job, automatic, findComment)
         .catch(error => console.error(error.message))
         .finally(() => { operations.automaticBusy = false; });
+      return job;
+    }
+    if (delivery === 'api') {
+      void runApiPosting(job, youtubeOAuth, verifyApiComment).catch(error => console.error(error.message));
       return job;
     }
     if (jobMode === 'manual') {
@@ -345,8 +406,17 @@ async function handle(request, url, operations) {
   throw new UserError('요청한 페이지를 찾을 수 없습니다.', 404);
 }
 
-export function createStudioServer({ demo = demoDriver(), openManual = openChrome, automatic = youtubeBrowser(), findComment = findPublishedComment } = {}) {
-  const operations = { demo, openManual, automatic, findComment, automaticBusy: false };
+export function createStudioServer({
+  demo = demoDriver(), openManual = openChrome, automatic = youtubeBrowser(), findComment = findPublishedComment,
+  youtubeOAuth = createYouTubeOAuth({
+    origin, clientId: process.env.YOUTUBE_OAUTH_CLIENT_ID, clientSecret: process.env.YOUTUBE_OAUTH_CLIENT_SECRET,
+    expectedChannelId: authorFor(automationProfile), expectedHandle: automationHandle, allowedVideoId: apiVideo,
+  }),
+  verifyApiComment = confirmComment,
+} = {}) {
+  const apiPostingEnabled = Boolean(youtubeOAuth.status().configured && settings.youtube && settings.ai &&
+    VIDEO_ID.test(apiVideo || '') && authorizedVideos.has(apiVideo) && authorFor(automationProfile));
+  const operations = { demo, openManual, automatic, findComment, automaticBusy: false, youtubeOAuth, apiPostingEnabled, verifyApiComment };
   const server = createServer(async (request, response) => {
     response.setHeader('x-content-type-options', 'nosniff');
     response.setHeader('referrer-policy', 'no-referrer');
@@ -359,6 +429,28 @@ export function createStudioServer({ demo = demoDriver(), openManual = openChrom
     }
     try {
       const url = new URL(request.url, origin);
+      if (request.method === 'GET' && url.pathname === '/api/youtube/oauth/start') {
+        if (!apiPostingEnabled || request.headers['sec-fetch-site'] === 'cross-site') {
+          throw new UserError('대시보드에서 공식 API 게시 설정을 확인하세요.', 403);
+        }
+        const location = youtubeOAuth.begin();
+        response.writeHead(303, { location, 'cache-control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (request.method === 'GET' && url.pathname === '/' && url.searchParams.has('state') &&
+          (url.searchParams.has('code') || url.searchParams.has('error'))) {
+        let result = 'failed';
+        try {
+          if (apiPostingEnabled) {
+            await youtubeOAuth.complete(url.searchParams);
+            result = 'connected';
+          }
+        } catch { /* Redirect away from the sensitive callback query on both outcomes. */ }
+        response.writeHead(303, { location: `/?youtubeOAuth=${result}`, 'cache-control': 'no-store' });
+        response.end();
+        return;
+      }
       const file = files.get(url.pathname);
       if (file && request.method === 'GET') {
         response.writeHead(200, { 'content-type': file[1], 'cache-control': 'no-cache' });
@@ -382,7 +474,10 @@ export function createStudioServer({ demo = demoDriver(), openManual = openChrom
       send(response, error.status || 500, { error: error.status ? error.message : '로컬 작업 중 오류가 발생했습니다.' });
     }
   });
-  server.on('close', () => { void Promise.allSettled([demo.close(), automatic.close()]); });
+  server.on('close', () => {
+    youtubeOAuth.disconnect?.();
+    void Promise.allSettled([demo.close(), automatic.close()]);
+  });
   return server;
 }
 

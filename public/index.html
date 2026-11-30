@@ -57,15 +57,28 @@
     <section class="panel publish-panel" aria-labelledby="publish-heading">
       <header class="panel-header"><span class="step">03</span><h2 id="publish-heading">댓글 달기</h2></header>
       <div class="panel-body">
-        <label class="field-label" for="profile">크롬 프로필</label>
+        <label class="field-label" id="profile-label" for="profile">크롬 프로필</label>
         <select id="profile"><option>유튜브1</option><option>유튜브2</option><option>유튜브3</option></select>
+        <div id="delivery-picker" class="profile-setup-panel" hidden>
+          <label class="field-label" for="delivery">게시 방식</label>
+          <select id="delivery">
+            <option value="automatic">크롬 자동 게시</option>
+            <option value="api">공식 API 게시</option>
+            <option value="manual">브라우저에서 직접 게시</option>
+          </select>
+        </div>
         <div id="profile-setup-panel" class="profile-setup-panel" hidden>
           <button class="button secondary" id="profile-setup" type="button">테스트 계정 로그인 창 열기</button>
           <p class="note">전용 크롬 창에서 승인된 테스트 계정으로 먼저 로그인하세요.</p>
         </div>
+        <div id="api-setup-panel" class="profile-setup-panel" hidden>
+          <p class="note" id="api-account" role="status">Google 계정을 연결하세요.</p>
+          <a class="button secondary" id="api-oauth-start" href="/api/youtube/oauth/start" target="_blank" rel="noopener">Google 계정 연결</a>
+          <button class="button secondary" id="api-oauth-refresh" type="button">채널 연결 확인</button>
+        </div>
         <div class="quota"><span>오늘 작업 한도</span><strong id="quota-count">0 / 10</strong><progress id="quota-bar" value="0" max="10"></progress></div>
         <ol class="timeline" id="timeline">
-          <li><i></i><span>프로필 열기</span></li>
+          <li><i></i><span id="profile-step">프로필 열기</span></li>
           <li><i></i><span id="input-step">댓글 입력</span></li>
           <li><i></i><span id="verify-step">시연 결과 확인</span></li>
         </ol>

@@ -6,7 +6,7 @@ const COMMENT_ID = /^[\w.-]{8,150}$/;
 const ytKey = process.env.YOUTUBE_API_KEY?.trim();
 const aiKey = process.env.GEMINI_API_KEY?.trim();
 const playlistId = process.env.YOUTUBE_UPLOADS_PLAYLIST?.trim();
-const geminiModel = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash';
+const geminiModel = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
 const profiles = ['유튜브1', '유튜브2', '유튜브3'];
 export const settings = { youtube: Boolean(ytKey), ai: Boolean(aiKey), profiles };
 export const authorizedVideos = new Set((process.env.YOUTUBE_OWNED_VIDEO_IDS || '').split(',').map(id => id.trim()).filter(id => VIDEO_ID.test(id)));
@@ -78,7 +78,7 @@ function liveVideo(item) {
   const { snippet, statistics } = item;
   const thumbnails = snippet.thumbnails || {};
   return {
-    id: item.id, title: snippet.title, channel: snippet.channelTitle,
+    id: item.id, title: snippet.title, channel: snippet.channelTitle, channelId: snippet.channelId,
     publishedAt: snippet.publishedAt, description: snippet.description || '',
     thumbnail: thumbnails.medium?.url || thumbnails.default?.url,
     views: statistics?.viewCount === undefined ? null : Number(statistics.viewCount),
