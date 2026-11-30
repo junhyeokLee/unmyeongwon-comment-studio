@@ -44,14 +44,14 @@ function pipeClient(child) {
   return {
     get finished() { return finished; },
     closed,
-    send(method, params = {}, sessionId) {
+    send(method, params = {}, sessionId, timeout = 5000) {
       if (finished) return Promise.reject(new Error('크롬에 연결할 수 없습니다.'));
       const next = ++id;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(next);
           reject(new Error(`크롬 응답 시간 초과 (${method})`));
-        }, 5000);
+        }, timeout);
         pending.set(next, {
           resolve(value) { clearTimeout(timer); pending.delete(next); resolve(value); },
           reject(error) { clearTimeout(timer); pending.delete(next); reject(error); },
@@ -114,10 +114,11 @@ export async function launchChrome({ directory, headless = false }) {
   const child = spawn(chromeExecutable(), [
     `--user-data-dir=${directory}`, '--remote-debugging-pipe', '--lang=ko',
     '--no-first-run', '--no-default-browser-check', '--window-size=1440,900',
-    ...(headless ? ['--headless', '--mute-audio'] : []), 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+    ...(headless ? ['--headless', '--mute-audio', '--disable-dev-shm-usage'] : []), 'about:blank',
+  ], { stdio: ['ignore', 'ignore', process.env.STUDIO_CHROME_DEBUG === '1' ? 'inherit' : 'ignore', 'pipe', 'pipe'] });
   const client = pipeClient(child);
-  try { await client.send('Browser.getVersion'); }
+  // Cold startup on a CI runner is slower than subsequent DevTools requests.
+  try { await client.send('Browser.getVersion', {}, undefined, 30000); }
   catch (error) { child.kill(); throw new Error('자동 입력용 크롬 프로필을 열 수 없습니다. Chrome 설치 상태와 열려 있는 시연 창을 확인하세요.', { cause: error }); }
   let initial;
   try {

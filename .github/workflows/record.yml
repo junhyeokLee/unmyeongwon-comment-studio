@@ -37,7 +37,7 @@ jobs:
           "$chrome" --version
           ffmpeg -hide_banner -encoders 2>&1 | grep -w libx264
           # The recorder clears API keys and uses only its temporary local data.
-          CHROME_EXECUTABLE="$chrome" npm run record:demo
+          CHROME_EXECUTABLE="$chrome" STUDIO_CHROME_DEBUG=1 npm run record:demo
 
       - name: Check codec, size, duration, and playback
         shell: bash

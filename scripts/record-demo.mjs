@@ -81,7 +81,7 @@ try {
   await page.click('.video-row:nth-child(1)');
   await page.waitFor("document.querySelector('#publish')?.disabled === false");
   await page.click('#publish');
-  await page.waitFor("document.querySelector('#result-link')?.hidden === false && document.querySelector('#publish')?.disabled === false", 25000);
+  await page.waitFor("document.querySelector('#result-link')?.hidden === false && document.querySelector('#publish')?.disabled === false", 55000);
   const captureTimeout = AbortSignal.timeout(6000);
   await Promise.race([captured, once(captureTimeout, 'abort').then(() => { throw new Error('게시 화면을 캡처하지 못했습니다.'); })]);
   if (frames.length < 10) throw new Error('댓글 입력 화면을 충분히 캡처하지 못했습니다.');
@@ -112,6 +112,7 @@ try {
   console.log(file);
 } catch (error) {
   console.error(`시연 영상을 만들지 못했습니다. ${error.message}`);
+  if (process.env.STUDIO_CHROME_DEBUG === '1' && error.cause) console.error(error.cause.message);
   process.exitCode = 1;
 } finally {
   await browser?.close();
