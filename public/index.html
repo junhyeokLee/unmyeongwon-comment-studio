@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>운명원 댓글 스튜디오</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="shell topbar-inner">
+    <a class="brand" href="/"><span class="brand-mark"><svg><use href="/icons.svg#logo"></use></svg></span>운명원 <span class="brand-divider"></span><span class="brand-app">댓글 스튜디오</span></a>
+    <span class="connection"><i></i><span id="connection">로컬 실행</span></span>
+  </div>
+</header>
+<main class="shell main">
+  <div class="intro">
+    <div><h1>댓글 작업실</h1><p>영상의 연애 고민을 짚고, 근거를 확인한 뒤 댓글을 준비하세요.</p></div>
+    <div class="mode-switch" aria-label="작업 모드"><button type="button" data-mode="demo" aria-pressed="true">시연</button><button type="button" data-mode="live" aria-pressed="false">실제 영상</button></div>
+  </div>
+  <div class="board">
+    <section class="panel video-panel" aria-labelledby="videos-heading">
+      <header class="panel-header"><span class="step">01</span><h2 id="videos-heading">영상 불러오기</h2></header>
+      <div class="panel-body">
+        <button class="button load-button" id="load"><svg><use href="/icons.svg#refresh"></use></svg>영상 불러오기</button>
+        <div class="video-filter" id="video-filter" hidden><button data-feed="new" aria-pressed="true">최신 영상</button><button data-feed="rising" aria-pressed="false">급상승 후보</button></div>
+        <form class="link-form" id="link-form" hidden>
+          <label class="field-label" for="url">유튜브 링크</label>
+          <div class="input-group"><input id="url" placeholder="영상 링크 또는 ID" required><button type="submit" class="icon-button" aria-label="링크로 영상 열기"><svg><use href="/icons.svg#link"></use></svg></button></div>
+        </form>
+        <div class="list-heading"><strong id="list-label">시연 영상</strong><span id="video-count"></span></div>
+        <div id="video-list" class="video-list"></div>
+        <p id="video-info" class="note">영상을 불러온 뒤 목록에서 선택하세요.</p>
+      </div>
+    </section>
+    <section class="panel draft-panel" aria-labelledby="draft-heading">
+      <header class="panel-header"><span class="step">02</span><h2 id="draft-heading">영상 선택</h2></header>
+      <div class="panel-body">
+        <div id="analysis-empty" class="empty"><strong>영상의 맥락을 확인하세요.</strong><p>목록에서 영상을 고르면 고민 한 줄과 댓글 초안이 여기에 표시됩니다.</p></div>
+        <div id="transcript-box" class="transcript-box" hidden>
+          <details><summary>자막 추가</summary><label class="sr-only" for="transcript">자막 입력</label><textarea id="transcript" placeholder="타임스탬프가 있는 자막 또는 텍스트를 붙여 넣으세요." rows="3" maxlength="22000"></textarea></details>
+          <button class="button secondary" id="generate">AI 초안 생성</button>
+        </div>
+        <div id="analysis" hidden>
+          <div class="selected-meta"><span id="selected-channel"></span><span id="draft-origin" class="tag"></span></div>
+          <h3 id="selected-title"></h3>
+          <div class="dilemma"><span>영상 속 고민</span><p id="dilemma"></p></div>
+          <div class="evidence"><div><span id="evidence-source"></span><span id="evidence-time" hidden></span></div><blockquote id="evidence-quote"></blockquote></div>
+          <div class="draft-heading"><label class="field-label" for="draft">댓글 초안</label><span id="char-count"></span></div>
+          <textarea class="draft-input" id="draft" rows="4" maxlength="700" spellcheck="false"></textarea>
+          <p class="note" id="draft-note"></p>
+        </div>
+        <p id="analysis-status" class="message" role="status" hidden></p>
+      </div>
+    </section>
+    <section class="panel publish-panel" aria-labelledby="publish-heading">
+      <header class="panel-header"><span class="step">03</span><h2 id="publish-heading">댓글 달기</h2></header>
+      <div class="panel-body">
+        <label class="field-label" for="profile">크롬 프로필</label>
+        <select id="profile"><option>유튜브1</option><option>유튜브2</option><option>유튜브3</option></select>
+        <div class="quota"><span>오늘 작업 한도</span><strong id="quota-count">0 / 10</strong><progress id="quota-bar" value="0" max="10"></progress></div>
+        <ol class="timeline" id="timeline">
+          <li><i></i><span>프로필 열기</span></li>
+          <li><i></i><span id="input-step">댓글 입력</span></li>
+          <li><i></i><span id="verify-step">시연 결과 확인</span></li>
+        </ol>
+        <button class="button primary" id="publish" disabled>시연 시작<svg><use href="/icons.svg#chevron"></use></svg></button>
+        <p class="note" id="publish-note">별도 크롬 프로필에서 로컬 댓글 입력과 게시를 시연합니다.</p>
+        <p id="publish-status" class="message" role="status" hidden></p>
+        <div id="manual-tools" class="manual-tools" hidden>
+          <button class="button secondary" id="copy"><svg><use href="/icons.svg#copy"></use></svg>예약한 댓글 복사</button>
+          <form id="verify-form"><label class="field-label" for="comment-link">게시한 댓글 링크</label><input id="comment-link" placeholder="유튜브 댓글 공유 링크" required><button class="button secondary" type="submit">댓글 확인</button></form>
+          <button class="text-button" id="release">미게시로 작업 종료</button>
+        </div>
+        <a id="result-link" class="result-link" target="_blank" rel="noopener" hidden>댓글 보기<svg><use href="/icons.svg#external"></use></svg></a>
+      </div>
+    </section>
+  </div>
+  <section class="activity" aria-labelledby="activity-heading">
+    <header><div><svg><use href="/icons.svg#history"></use></svg><h2 id="activity-heading">활동 기록</h2></div><button class="text-button" id="reload-history">새로고침</button></header>
+    <p class="note" id="history-empty">댓글 작업을 시작하면 여기에 기록됩니다.</p>
+    <div class="table-scroll" id="history-wrap" hidden>
+      <table><thead><tr><th>시간</th><th>영상</th><th>프로필</th><th>댓글</th><th>상태</th></tr></thead><tbody id="history"></tbody></table>
+    </div>
+  </section>
+</main>
+</body>
+</html>

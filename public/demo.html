@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>운명원 · 로컬 댓글 시연</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/demo.js"></script>
+</head>
+<body class="demo-page">
+<header class="topbar"><div class="shell topbar-inner">
+  <a class="brand" href="/"><span class="brand-mark"><svg><use href="/icons.svg#logo"></use></svg></span>운명원 <span class="brand-divider"></span><span class="brand-app">댓글 시연</span></a>
+  <span class="connection"><i></i>로컬 시연 환경</span>
+</div></header>
+<main class="demo-shell">
+  <p class="demo-notice">이 페이지의 댓글은 로컬 시연 기록에 저장됩니다.</p>
+  <section class="demo-feature"><div class="demo-feature-inner"><span id="demo-profile"></span><h1 id="demo-title">댓글 작업을 여는 중</h1></div></section>
+  <section class="demo-editor">
+    <h2>댓글</h2>
+    <label class="field-label" for="demo-draft">댓글 입력</label>
+    <textarea id="demo-draft" rows="4" readonly></textarea>
+    <div class="demo-actions"><p id="demo-status" role="status">프로필을 확인하는 중…</p><button id="demo-submit" class="button primary" disabled>게시</button></div>
+    <article class="demo-result" id="demo-result" hidden><strong id="demo-author"></strong><p id="demo-comment"></p></article>
+  </section>
+</main>
+</body>
+</html>
