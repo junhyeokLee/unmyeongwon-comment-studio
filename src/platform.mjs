@@ -260,23 +260,42 @@ function commentLink(video, id) {
 
 export async function confirmComment(id, video, profile, draft, notBefore) {
   if (typeof id !== 'string' || !COMMENT_ID.test(id)) throw new UserError('유튜브 댓글 링크를 확인하세요.');
-  const { channel, reservedSecond } = expectedPublication(profile, notBefore);
-  const [comment] = await youtube('comments', { part: 'snippet', id, textFormat: 'plainText' });
+  if (typeof video !== 'string' || !VIDEO_ID.test(video)) throw new UserError('영상 ID를 확인하세요.');
+  const expected = expectedPublication(profile, notBefore);
+  const text = normalizeComment(draft);
+  if (!text) throw new UserError('기록된 댓글 초안을 확인하세요.', 422);
+  const [comment] = await youtube('comments', { part: 'snippet', id, textFormat: 'plainText' }).catch(error => {
+    if (error.status === 404) return [];
+    throw error;
+  });
   const found = comment?.snippet;
-  if (found?.videoId !== video || !matchesComment(found, channel, draft)) {
+  const author = found?.authorChannelId?.value;
+  if ((comment?.id && comment.id !== id) || found?.parentId ||
+      (found?.videoId && found.videoId !== video) || (author && author !== expected.channel)) {
     throw new UserError('영상, 작성자 또는 댓글 내용이 기록과 일치하지 않습니다.', 422);
   }
-  if (!isRecentComment(found, reservedSecond)) {
-    throw new UserError('댓글 게시 시간은 작업 예약 시간 이후여야 합니다. 예약 후 작성한 댓글의 링크를 입력하세요.', 422);
+  if (found?.videoId === video && matchesComment(found, expected.channel, text)) {
+    if (!isRecentComment(found, expected.reservedSecond)) {
+      throw new UserError('댓글 게시 시간은 작업 예약 시간 이후여야 합니다. 예약 후 작성한 댓글의 링크를 입력하세요.', 422);
+    }
+    return commentLink(video, id);
   }
-  return commentLink(video, id);
+  // A standalone comment does not necessarily include videoId. Use its public
+  // thread, which explicitly identifies the video, before accepting the receipt.
+  const verified = await scanPublishedComments(video, text, expected, id);
+  if (verified) return verified;
+  throw new UserError('영상, 작성자 또는 댓글 내용이 기록과 일치하지 않습니다.', 422);
 }
 
 export async function findPublishedComment(video, profile, draft, notBefore) {
   if (typeof video !== 'string' || !VIDEO_ID.test(video)) throw new UserError('영상 ID를 확인하세요.');
-  const { channel, reservedSecond } = expectedPublication(profile, notBefore);
+  const expected = expectedPublication(profile, notBefore);
   const expectedText = normalizeComment(draft);
   if (!expectedText) throw new UserError('기록된 댓글 초안을 확인하세요.', 422);
+  return scanPublishedComments(video, expectedText, expected);
+}
+
+async function scanPublishedComments(video, expectedText, { channel, reservedSecond }, requiredId) {
   const params = { part: 'snippet', videoId: video, maxResults: '100', order: 'time', textFormat: 'plainText' };
   let matchedId;
   for (let pageNumber = 0; pageNumber < 3; pageNumber += 1) {
@@ -287,9 +306,11 @@ export async function findPublishedComment(video, profile, draft, notBefore) {
       const comment = thread?.topLevelComment;
       if (thread?.videoId !== video || thread.isPublic !== true ||
           typeof comment?.id !== 'string' || !COMMENT_ID.test(comment.id)) continue;
+      if (requiredId && comment.id !== requiredId) continue;
       const snippet = comment.snippet;
       if (!matchesComment(snippet, channel, expectedText) || !isRecentComment(snippet, reservedSecond)) continue;
       if (snippet.parentId || (snippet.videoId && snippet.videoId !== video)) continue;
+      if (requiredId) return commentLink(video, requiredId);
       if (matchedId && matchedId !== comment.id) {
         throw new UserError('동일한 댓글이 여러 개 확인되었습니다. 실제 게시 결과를 확인해 주세요.', 409);
       }
